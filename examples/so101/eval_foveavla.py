@@ -1,10 +1,17 @@
 """Open-loop eval of a FoveaVLA-SO101 checkpoint on held-out episodes.
 
-Queries every REPLAN frames. The crop at each query comes from one of two sources:
+Queries every REPLAN frames. The crop at each query comes from one of these sources:
   self - the box the model predicted at the previous query (the first query sees the full frame), as on the robot;
-  gt   - an exact crop around the labelled interaction box at t (full frame where the label is invalid).
+  gt   - an exact crop around the labelled interaction box at t (full frame where the label is invalid);
+  full - no fovea: the crop slot shows the full frame at every query (as in a tenth of the training samples).
 Reports action-chunk MAE against the recorded absolute actions, and IoU of the predicted future box against the
 label at t+REPLAN where that label is valid.
+
+It also reports the error in millimetres: the distance between where the predicted and the recorded joint targets
+put the hand (forward kinematics, foveavla.shared.spatial) - over the executed steps of every query (hand_mm), over
+the queries of the last second before a grasp or release (near), and at the grasp / release frame itself, from the
+query that executes it (now) and from the query before (ahead, 8-15 steps earlier). The grasp and release frames
+come from summary.csv of the focus boxes.
 
 --episodes picks other episodes than the single-task held-out set, each prompted with its own task. With --steps the
 summary also holds the open-loop MSE/MAE of openpi's scripts/eval_so101_open_loop.py (the gr00t protocol: chunks tiled
@@ -32,6 +39,7 @@ import build_store as bs
 from build_store import rd, _sample_aligned_depth
 from foveavla.policies import policy_config, so101_policy
 from foveavla.shared import motion as _motion
+from foveavla.shared import spatial as _spatial
 from foveavla.training import config as _config
 from foveavla_client import gaze as _gaze
 
@@ -102,6 +110,13 @@ def main():
     has_motion = getattr(cfg.model, "motion_image_key", None) is not None
     is_gaze = bool(getattr(cfg.data, "gaze_targets", False))
     rng = np.random.default_rng(0)
+    calibration = _spatial.Calibration.load(so101_policy.LEFTARM_CALIBRATION)
+    events = {}
+    if os.path.exists(f"{a.boxes}/summary.csv"):
+        sm = pd.read_csv(f"{a.boxes}/summary.csv")
+        if {"grasp", "release"} <= set(sm.columns):
+            events = {int(r.episode): {"grasp": int(r.grasp), "release": int(r.release)}
+                      for r in sm.dropna(subset=["grasp", "release"]).itertuples()}
     info = json.load(open(f"{a.root}/meta/info.json"))["features"]["observation.images.top_depth"]["info"]
     prompts = pd.read_parquet(f"{a.root}/meta/tasks.parquet").sort_values("task_index").index.tolist()
     eps = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(f"{a.root}/meta/episodes/chunk-*/*.parquet"))])
@@ -133,7 +148,7 @@ def main():
                                               use_foveal_box=a.foveal_box == "on")
             for t in range(0, n, REPLAN):
                 depth, dvalid = bs.dequantize(vids["top_depth"][t], info)
-                box = prev if mode == "self" else (gt_box[t] if gt_valid[t] else None)
+                box = prev if mode == "self" else (gt_box[t] if gt_valid[t] and mode != "full" else None)
                 if mode == "shift" and box is not None:
                     half = (box[2:] - box[:2]) / 2
                     c = np.clip((box[:2] + box[2:]) / 2 + rng.uniform(-a.shift, a.shift, 2) / shape[1::-1], half, 1 - half)
@@ -145,6 +160,12 @@ def main():
                 chunk = np.asarray(out["actions"])
                 target = action[np.minimum(np.arange(t, t + len(chunk)), n - 1)]
                 err = np.abs(chunk - target)
+                hand_err = 1000 * np.linalg.norm(calibration.hand(chunk[:, :5]) - calibration.hand(target[:, :5]), axis=-1)
+                hand = dict(hand_mm=float(hand_err[:REPLAN].mean()), near=False)
+                for name, frame in events.get(e, {}).items():
+                    if 0 <= frame - t < len(chunk):
+                        hand |= {f"{name}_mm": float(hand_err[frame - t]), f"{name}_steps": frame - t}
+                    hand["near"] |= 0 <= frame - t <= 30
                 if a.steps and t % len(chunk) == 0 and t < min(a.steps, n - len(chunk)):
                     errs.append(chunk - target)
                 pb, pv = np.asarray(out["future_interaction_box"], np.float32), bool(out["future_interaction_box_valid"])
@@ -172,7 +193,7 @@ def main():
                 rows.append(dict(mode=mode, episode=e, t=t, mae=float(err.mean()), mae_exec=float(err[:REPLAN].mean()),
                                  **{f"mae_j{j}": float(err[:, j].mean()) for j in range(6)}, box_valid=pv,
                                  **dict(zip(("px1", "py1", "px2", "py2"), map(float, pb))),
-                                 iou=float(iou(pb, gt_box[f])) if (pv and labelled) else np.nan, **extra))
+                                 iou=float(iou(pb, gt_box[f])) if (pv and labelled) else np.nan, **hand, **extra))
             if errs:
                 d_ = np.concatenate(errs)
                 tiled.append(dict(mode=mode, episode=e, mse=float((d_ ** 2).mean()), mae=float(np.abs(d_).mean()),
@@ -184,6 +205,16 @@ def main():
     summary = {m: {k: float(g[k].mean()) for k in ["mae", "mae_exec"] + [f"mae_j{j}" for j in range(6)] + ["box_valid", "iou"]}
                | {"queries": int(len(g))} for m, g in R.groupby("mode")}
     result = {"checkpoint": a.checkpoint, "episodes": list(a.episodes), "replan": REPLAN, "summary": summary}
+    hand = {}
+    for m, g in R.groupby("mode"):
+        hand[m] = {"all": float(g.hand_mm.mean()), "near": float(g.hand_mm[g.near].mean()) if g.near.any() else None}
+        for name in ("grasp", "release"):
+            if f"{name}_mm" in g:
+                k = g[f"{name}_steps"]
+                for label, pick in (("now", k < REPLAN), ("ahead", (k >= REPLAN) & (k < 2 * REPLAN))):
+                    v = g.loc[pick, f"{name}_mm"]
+                    hand[m][f"{name}_{label}"] = {"median": float(v.median()), "mean": float(v.mean()), "events": int(len(v))}
+    result["hand_mm"] = hand
     if has_motion:
         result["motion"] = {"lag": a.motion_lag, "stream": a.motion}
     if getattr(cfg.data, "spatial_calibration", None) is not None:
