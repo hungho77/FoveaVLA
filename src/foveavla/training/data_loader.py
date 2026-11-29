@@ -103,6 +103,7 @@ def create_rlds_dataset(
             episodes=data_config.so101_train_episodes or None,
             motion_lag=data_config.so101_motion_lag,
             gaze_dropout=data_config.so101_gaze_dropout,
+            gaze_targets=data_config.so101_gaze_targets,
             shuffle=shuffle,
             repeat=repeat,
             seed=seed,

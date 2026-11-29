@@ -15,6 +15,14 @@ still image at the start of the episode); --motion off hides the stream from the
 A model with the spatial state gets the region of the full view its crop shows (none at the first self query), from
 which the policy computes the gaze offset; --gaze off hides the gaze from the model instead.
 
+A gaze model (foveavla_client.gaze: focus, recall box, foveal box) is run as on the robot in the self mode: a
+GazeController turns its outputs into the box of the next crop, correcting the recalled box with the colour locators
+of the two cubes (--locators off: none) and with the foveal box (--foveal-box off: not used), and holding it. A third
+mode, shift, crops around the labelled box displaced by a random offset of up to --shift pixels and reports how far
+the foveal box is from the label: whether the model measures where the target is in its fovea. Per query the csv
+holds the focus, and the centre error in pixels of the recall box, of the foveal box and of the gaze (the box the next
+crop uses); summary.json adds their medians per mode and per focus.
+
 Run from the repo root with PYTHONPATH=src:packages/foveavla-client/src:examples/so101 (see README.md).
 """
 import argparse, glob, json, os
@@ -22,11 +30,17 @@ import numpy as np, pandas as pd
 
 import build_store as bs
 from build_store import rd, _sample_aligned_depth
-from foveavla.policies import policy_config
+from foveavla.policies import policy_config, so101_policy
 from foveavla.shared import motion as _motion
 from foveavla.training import config as _config
+from foveavla_client import gaze as _gaze
 
 REPLAN = 8
+LOCATORS = {so101_policy.FOCI.index("red cube"): _gaze.RED, so101_policy.FOCI.index("blue cube"): _gaze.BLUE}
+
+
+def centre_px(box, shape):
+    return np.array([(box[0] + box[2]) / 2 * shape[1], (box[1] + box[3]) / 2 * shape[0]])
 
 
 def iou(a, b):
@@ -79,10 +93,15 @@ def main():
     ap.add_argument("--motion-lag", type=int, default=REPLAN, help="frame lag of the motion image (motion models)")
     ap.add_argument("--motion", choices=("on", "off"), default="on", help="off: hide the motion stream from the model")
     ap.add_argument("--gaze", choices=("on", "off"), default="on", help="off: hide the gaze (spatial models)")
+    ap.add_argument("--locators", choices=("on", "off"), default="on", help="gaze models: colour locators of the cubes")
+    ap.add_argument("--foveal-box", choices=("on", "off"), default="on", help="gaze models: correct with the foveal box")
+    ap.add_argument("--shift", type=float, default=45.0, help="gaze models, shift mode: largest crop offset in pixels")
     a = ap.parse_args()
     cfg = _config.get_config(a.config)
     policy = policy_config.create_trained_policy(cfg, a.checkpoint)
     has_motion = getattr(cfg.model, "motion_image_key", None) is not None
+    is_gaze = bool(getattr(cfg.data, "gaze_targets", False))
+    rng = np.random.default_rng(0)
     info = json.load(open(f"{a.root}/meta/info.json"))["features"]["observation.images.top_depth"]["info"]
     prompts = pd.read_parquet(f"{a.root}/meta/tasks.parquet").sort_values("task_index").index.tolist()
     eps = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(f"{a.root}/meta/episodes/chunk-*/*.parquet"))])
@@ -104,27 +123,56 @@ def main():
         B = pd.read_parquet(f"{a.boxes}/episode_{e:03d}.parquet")
         gt_box = B[["x1", "y1", "x2", "y2"]].to_numpy(np.float32)
         gt_valid = B["valid"].to_numpy()
+        focus_true = bs.future_focus(a.boxes, e, n)
+        shape = vids["top"][0].shape
         for mode in a.modes.split(","):
+            if mode == "shift" and not is_gaze:
+                continue
             prev, errs = None, []
+            controller = _gaze.GazeController(LOCATORS if a.locators == "on" else None,
+                                              use_foveal_box=a.foveal_box == "on")
             for t in range(0, n, REPLAN):
                 depth, dvalid = bs.dequantize(vids["top_depth"][t], info)
                 box = prev if mode == "self" else (gt_box[t] if gt_valid[t] else None)
+                if mode == "shift" and box is not None:
+                    half = (box[2:] - box[:2]) / 2
+                    c = np.clip((box[:2] + box[2:]) / 2 + rng.uniform(-a.shift, a.shift, 2) / shape[1::-1], half, 1 - half)
+                    box = np.concatenate([c - half, c + half]).astype(np.float32)
                 earlier = vids["top"][max(t - a.motion_lag, 0)] if has_motion else None
-                out = policy.infer(obs_for(vids["top"][t], depth, dvalid, state[t], prompt, box, earlier,
-                                           a.motion == "on", a.gaze == "on"))
+                obs = obs_for(vids["top"][t], depth, dvalid, state[t], prompt, box, earlier, a.motion == "on",
+                              a.gaze == "on")
+                out = policy.infer(obs)
                 chunk = np.asarray(out["actions"])
                 target = action[np.minimum(np.arange(t, t + len(chunk)), n - 1)]
                 err = np.abs(chunk - target)
                 if a.steps and t % len(chunk) == 0 and t < min(a.steps, n - len(chunk)):
                     errs.append(chunk - target)
                 pb, pv = np.asarray(out["future_interaction_box"], np.float32), bool(out["future_interaction_box_valid"])
-                if pv:
-                    prev = pb
                 f = t + REPLAN
+                labelled = f < n and gt_valid[f]
+                extra = {}
+                if is_gaze:
+                    # The recall box drives the gaze as before; the controller corrects and holds it.
+                    region = obs["observation/foveal_region"]
+                    region = region if np.all(np.isfinite(region)) else None
+                    foveal = np.asarray(out["foveal_box"], np.float32) if bool(out["foveal_box_valid"]) else None
+                    focus = int(out["focus"])
+                    target = centre_px(gt_box[f], shape) if labelled else None
+                    dist = lambda b: float(np.hypot(*(centre_px(b, shape) - target))) if labelled and b is not None else np.nan  # noqa: E731
+                    seen = None if foveal is None or region is None else _gaze.from_foveal_frame(foveal, region)
+                    extra = dict(focus=focus, focus_true=int(focus_true[t]), recall_err=dist(pb if pv else None),
+                                 foveal_err=dist(seen), crop_err=dist(box))
+                    prev = controller.update(vids["top"][t], focus, pb, foveal, region) if mode == "self" else None
+                    if prev is not None:
+                        extra |= dict(gaze_err=dist(prev), gaze_iou=float(iou(prev, gt_box[f])) if labelled else np.nan,
+                                      source=controller.source, locked=controller.locked,
+                                      **dict(zip(("gx1", "gy1", "gx2", "gy2"), map(float, prev))))
+                elif pv:
+                    prev = pb
                 rows.append(dict(mode=mode, episode=e, t=t, mae=float(err.mean()), mae_exec=float(err[:REPLAN].mean()),
                                  **{f"mae_j{j}": float(err[:, j].mean()) for j in range(6)}, box_valid=pv,
                                  **dict(zip(("px1", "py1", "px2", "py2"), map(float, pb))),
-                                 iou=float(iou(pb, gt_box[f])) if (pv and f < n and gt_valid[f]) else np.nan))
+                                 iou=float(iou(pb, gt_box[f])) if (pv and labelled) else np.nan, **extra))
             if errs:
                 d_ = np.concatenate(errs)
                 tiled.append(dict(mode=mode, episode=e, mse=float((d_ ** 2).mean()), mae=float(np.abs(d_).mean()),
@@ -140,6 +188,18 @@ def main():
         result["motion"] = {"lag": a.motion_lag, "stream": a.motion}
     if getattr(cfg.data, "spatial_calibration", None) is not None:
         result["gaze"] = a.gaze
+    if is_gaze:
+        R["focus_ok"] = (R.focus == R.focus_true).where(R.focus_true >= 0)
+        R["focus_name"] = R.focus_true.map(lambda k: so101_policy.FOCI[k] if k >= 0 else "-")
+        cols = [c for c in ("focus_ok", "recall_err", "foveal_err", "gaze_err", "crop_err", "gaze_iou", "locked") if c in R]
+        med = lambda g: {c: float(g[c].astype(float).mean() if c in ("focus_ok", "gaze_iou", "locked") else g[c].median()) for c in cols}  # noqa: E731
+        result["gaze_model"] = {
+            "locators": a.locators, "foveal_box": a.foveal_box, "shift_px": a.shift,
+            "note": "focus_ok, gaze_iou, locked: means; *_err: median centre error in pixels against the label",
+            "by_mode": {m: med(g) for m, g in R.groupby("mode")},
+            "by_mode_and_focus": {m: {k: med(h) | {"queries": int(len(h))} for k, h in g.groupby("focus_name")}
+                                  for m, g in R.groupby("mode")},
+        }
     if tiled:
         T = pd.DataFrame(tiled)
         T.to_csv(f"{a.out}/open_loop.csv", index=False)

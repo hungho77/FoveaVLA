@@ -62,6 +62,14 @@ NEAR = 110  # px: a tip-located drawer focus farther than this from the cube lyi
 # arm's red servo wires and the blue sticker on the drawer unit are small clusters of the same colours.
 MIN_SIZE = 0.3
 COLUMN = {"handle": "drawer", "front": "drawer", "dest": "target"}  # role column the focus is stored under
+NAME = {"handle": "drawer handle", "cube": "red cube", "dest": "place in the drawer", "front": "drawer front",
+        "pot": "steel pot"}
+
+
+def focus_name(task, phase):
+    """What `phase` of `task` looks at, as named in foveavla.policies.so101_policy.FOCI."""
+    k = FOCUS[task][phase]
+    return ("orange hollow cube" if task == "pot" else "blue cube") if k == "target" else NAME[k]
 OFF = 75  # px: a detected focus farther than this from the gripper tip at the grasp / release is replaced by the tip
 # Window side as a multiple of --side: the pot is ~125 px wide, and the tip-located foci need room for the error of
 # the tip fit and for the travel of the drawer.

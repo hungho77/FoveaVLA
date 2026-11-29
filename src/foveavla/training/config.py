@@ -82,6 +82,8 @@ class DataConfig:
     so101_motion_lag: tuple[int, int] | None = None
     # Share of the training samples whose gaze is hidden; None when the state has no spatial part.
     so101_gaze_dropout: float | None = None
+    # The future box becomes the three boxes of a gaze model (focus, recall box, foveal box).
+    so101_gaze_targets: bool = False
 
 
 class GroupFactory(Protocol):
@@ -265,13 +267,21 @@ class SO101FovealDataConfig(DataConfigFactory):
     spatial_calibration: str | None = None
     # Training hides the gaze for this share of the samples (on top of those whose crop is the full view).
     gaze_dropout: float = 0.15
+    # Train a gaze model (foveavla_client.gaze): besides the future box in the full view, the model outputs what the
+    # subtask looks at (an index into so101_policy.FOCI) and the future box in the frame of its foveal crop. Needs a
+    # model with three future boxes and a store with `future_focus`.
+    gaze_targets: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         if self.store_dir is None:
             raise ValueError("Set the SO101 store directory")
-        if model_config.future_bbox_count != 1 or model_config.image_keys != ("base_0_rgb", "left_wrist_0_rgb"):
-            raise ValueError("The SO101 store has one top camera: one full view, one foveal crop, one future box")
+        boxes = 3 if self.gaze_targets else 1
+        if model_config.future_bbox_count != boxes or model_config.image_keys != ("base_0_rgb", "left_wrist_0_rgb"):
+            raise ValueError(
+                "The SO101 store has one top camera: one full view, one foveal crop, and one future box "
+                "(three with gaze_targets)"
+            )
         has_motion = getattr(model_config, "motion_image_key", None) is not None
         if has_motion and model_config.motion_image_key != so101_policy.MOTION_IMAGE_KEY:
             raise ValueError(f"The SO101 motion image is stored under '{so101_policy.MOTION_IMAGE_KEY}'")
@@ -289,12 +299,12 @@ class SO101FovealDataConfig(DataConfigFactory):
         if has_motion:
             keys.append("observation/motion_image")
         inputs = so101_policy.SO101MotionInputs() if has_motion else droid_policy.DroidInputs()
-        outputs = so101_policy.SO101Outputs()
+        outputs = so101_policy.SO101Outputs(gaze=self.gaze_targets)
         if self.spatial_calibration is not None:
             keys.append("observation/foveal_region")
             memory = so101_policy.BoxMemory()
             inputs = so101_policy.SO101SpatialInputs(inputs, self.spatial_calibration, memory)
-            outputs = so101_policy.SO101Outputs(memory)
+            outputs = so101_policy.SO101Outputs(memory, gaze=self.gaze_targets)
         data_transforms = _transforms.Group(
             inputs=[inputs, _transforms.DeltaActions(_transforms.make_bool_mask(5, -1))],
             outputs=[_transforms.AbsoluteActions(_transforms.make_bool_mask(5, -1)), outputs],
@@ -308,6 +318,7 @@ class SO101FovealDataConfig(DataConfigFactory):
             so101_train_episodes=self.train_episodes,
             so101_motion_lag=self.motion_lag if has_motion else None,
             so101_gaze_dropout=self.gaze_dropout if self.spatial_calibration is not None else None,
+            so101_gaze_targets=self.gaze_targets,
         )
 
 
@@ -664,6 +675,27 @@ _so101_task2_spatial_config = dataclasses.replace(
     | {"model_name": "FoveaVLA-Single-SO101-Task2-Spatial", "spatial_state": "hand_xyz+gaze_offset_xyz+has_gaze_v1"},
 )
 
+# foveavla_so101_task2 as a gaze model (foveavla_client.gaze): three groups of four location tokens instead of one -
+# what the subtask looks at, the future box in the full view (as before), and the same box in the frame of the foveal
+# crop, which the client's GazeController uses to correct and hold the gaze. No new parameters. The box loss weight is
+# tripled so that each token weighs as in foveavla_so101_task2 (the loss is a mean over the box tokens).
+_so101_task2_gaze_config = dataclasses.replace(
+    _so101_task2_config,
+    name="foveavla_so101_task2_gaze",
+    model=dataclasses.replace(
+        _so101_task2_config.model,
+        future_bbox_count=3,
+        bbox_loss_weight=3 * _so101_task2_config.model.bbox_loss_weight,
+    ),
+    data=dataclasses.replace(_so101_task2_config.data, gaze_targets=True),
+    policy_metadata=_so101_task2_config.policy_metadata
+    | {
+        "model_name": "FoveaVLA-Single-SO101-Task2-Gaze",
+        "gaze_outputs": "focus+recall_box+foveal_box_v1",
+        "foci": so101_policy.FOCI,
+    },
+)
+
 _CONFIGS_DICT = {
     config.name: config
     for config in (
@@ -676,6 +708,7 @@ _CONFIGS_DICT = {
         _so101_task2_config,
         _so101_task2_motion_config,
         _so101_task2_spatial_config,
+        _so101_task2_gaze_config,
     )
 }
 CONFIG_NAMES = tuple(_CONFIGS_DICT)

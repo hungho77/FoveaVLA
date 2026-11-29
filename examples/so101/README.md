@@ -27,6 +27,7 @@ All four start from `pi05_base` and train at batch 32 for 20k steps. They hold o
 | `build_store.py` | 224×224 store: letterboxed top, foveal crop, wrist, metric depth and its validity, plus `meta.parquet` |
 | `calibrate_camera.py` | arm-to-camera calibration from the recorded episodes, for the spatial state (below) |
 | `eval_foveavla.py` | open-loop eval of C/C' on the held-out episodes, with crops from the model's own boxes (`self`) or the labels (`gt`) |
+| `packages/foveavla-client/.../gaze.py` | `GazeController` and locators for a gaze model (below): the box a client crops its next foveal image with |
 | `eval_pi05.py` | the same eval for A/B |
 | `check_pt_policy.py` | JAX vs PyTorch policy on one frame with the same noise |
 
@@ -256,4 +257,64 @@ python scripts/compute_norm_stats.py --config-name foveavla_so101_task2_spatial
 python scripts/train_pytorch.py foveavla_so101_task2_spatial --exp-name task2_spatial_bs128_6k \
     --pytorch-weight-path /path/to/pi05_base_pytorch --no-wandb-enabled
 python examples/so101/eval_foveavla.py ... --config foveavla_so101_task2_spatial [--gaze off]
+```
+
+### Gaze model
+
+On the held-out episodes the box of `foveavla_so101_task2` is recalled, not measured: 98% of its predicted boxes lie
+within 3 px of the box of some training episode (22% of the labels do), 19 px off the label (median centre error, 120
+px window; 50 px when picking the cube in the drawer task). Each training episode has one fixed box per subtask, so
+there are only about fifty answers per task and subtask to choose from, and holding the current box would score an
+IoU of 0.96 where the model scores 0.61. Recalling is a fair first guess; it has to be corrected against what is
+seen, and then held. `foveavla_so101_task2_gaze` and `foveavla_client.gaze` do that in four steps:
+
+1. **What** - the model names the focus of the subtask at t+8, an index into `so101_policy.FOCI` (drawer handle, red
+   cube, blue cube, place in the drawer, drawer front, ...).
+2. **Recall** - the future box in the full view, as before. Coarse.
+3. **Correct** - the same box in the frame of the foveal crop the model was shown (the *foveal box*). The target is
+   several times larger there than in the full view, and 45% of the training crops are jittered, each frame by its
+   own offset, so this output cannot be recalled per episode: it has to be read off the crop. Where a locator
+   exists for the focus (the two cubes: `gaze.RED`, `gaze.BLUE`, a colour threshold on the native frame), the client
+   uses that instead.
+4. **Hold** - `GazeController` (client side, where the native-resolution frame is) starts a fixation when the focus
+   changes or the recall box moves away for two queries in a row, takes the median of the measurements since then as
+   the gaze, and locks it once three agree; a locked gaze ignores measurements more than 15 px away (the cube being
+   carried off, the hand in front of it). A measurement farther than half a foveal crop (90 px) from the recall box
+   is not trusted.
+
+The three outputs are three groups of four location tokens (`future_bbox_count=3`; the focus is the box
+`[k/16, 1/4, (k+1)/16, 3/4]`), so the model code, the parameters and `pi05_base` are unchanged; the box loss weight
+is tripled to keep the weight of each token. The policy returns `future_interaction_box` (the recall box, so a client
+without a controller works as before), `focus`, `focus_name`, `foveal_box` and their `_valid` flags.
+
+The focus labels come from the focus boxes: `build_store.py` writes `future_focus` (`--add-focus` adds it to an
+existing store without rendering). Fed with the recorded boxes of `foveavla_so101_task2` on the held-out episodes
+(focus looked up from the nearest training fixation, colour locators, no foveal box), the controller brings the
+gaze to 0.3-1 px of the label on the two cubes (from 8-50 px) and the mean jump between queries inside a fixation
+from 6.9 to 3.0 px. The handle, the drawer front and the place in the drawer have no locator - their labels are
+where the hand will be - and are left to the foveal box.
+
+```bash
+python examples/so101/build_store.py --root $DATA --boxes boxes_focus --out $FOVEAVLA_SO101_TASK2_STORE --add-focus
+cp -r assets/foveavla_so101_task2 assets/foveavla_so101_task2_gaze   # same state and actions: same norm stats
+python scripts/train_pytorch.py foveavla_so101_task2_gaze --exp-name task2_gaze_bs128_2k --num-train-steps 2001 \
+    --pytorch-weight-path /path/to/pi05_base_pytorch --no-wandb-enabled
+python examples/so101/eval_foveavla.py ... --config foveavla_so101_task2_gaze --modes self,gt,shift \
+    [--locators off] [--foveal-box off]
+```
+
+On the robot:
+
+```python
+from foveavla_client import gaze, image_tools
+controller = gaze.GazeController({1: gaze.RED, 2: gaze.BLUE})   # indices of "red cube", "blue cube" in FOCI
+box, region = None, None                                        # controller.reset() at the start of an episode
+...
+crop = frame_224 if box is None else image_tools.extract_foveal_crop_direct(frame, box)
+out = policy.infer({..., "observation/foveal_image": crop})
+foveal = out["foveal_box"] if out["foveal_box_valid"] else None
+box = controller.update(frame, int(out["focus"]), out["future_interaction_box"], foveal, region)
+h, w = frame.shape[:2]
+region = None if box is None else (
+    np.array(image_tools.resolve_foveal_crop_direct_bbox((h, w), box), np.float32) / [w, h, w, h])
 ```

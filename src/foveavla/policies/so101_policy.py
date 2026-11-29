@@ -1,6 +1,7 @@
 """SO101 inputs and outputs: five arm joints and the gripper; inputs are DroidInputs (state = joints + gripper),
 optionally with the motion image of the top view and with the spatial state (hand position and gaze offset in the
-robot frame)."""
+robot frame). Outputs of a gaze model (foveavla_client.gaze) are split into the focus, the recall box and the foveal
+box."""
 
 import dataclasses
 import pathlib
@@ -8,6 +9,7 @@ import time
 
 import numpy as np
 from foveavla_client import foveation
+from foveavla_client import gaze
 from foveavla_client import image_tools
 
 from foveavla import transforms
@@ -18,6 +20,16 @@ from foveavla.shared import spatial
 MOTION_IMAGE_KEY = "motion_0_rgb"
 # Arm and top camera of hungho77/so101-left-arm-task3, fitted by examples/so101/calibrate_camera.py.
 LEFTARM_CALIBRATION = pathlib.Path(__file__).with_name("so101_leftarm_calibration.json")
+# What a subtask of the left-arm tasks looks at (examples/so101/build_focus_boxes.py). A gaze model outputs the index.
+FOCI = (
+    "drawer handle",
+    "red cube",
+    "blue cube",
+    "place in the drawer",
+    "drawer front",
+    "steel pot",
+    "orange hollow cube",
+)
 
 
 class SO101MotionInputs(transforms.DataTransformFn):
@@ -138,6 +150,8 @@ class SO101SpatialInputs(transforms.DataTransformFn):
 class SO101Outputs(transforms.DataTransformFn):
     # Set (and shared with SO101SpatialInputs) to remember the returned box for the next query's gaze point.
     memory: BoxMemory | None = None
+    # The model is a gaze model: its three boxes are the focus, the recall box and the foveal box.
+    gaze: bool = False
 
     def __call__(self, data: dict) -> dict:
         data = foveation.canonicalize_fields(data)
@@ -146,6 +160,19 @@ class SO101Outputs(transforms.DataTransformFn):
         for key in ("future_interaction_box", "future_interaction_box_valid"):
             if key in data:
                 outputs[key] = np.asarray(data[key])
+        if self.gaze and "future_interaction_box" in outputs:
+            box, valid = outputs["future_interaction_box"], outputs["future_interaction_box_valid"]
+            index = gaze.box_to_focus(box[0])
+            outputs |= {
+                # The recall box keeps the name a client without a GazeController crops with.
+                "future_interaction_box": box[1],
+                "future_interaction_box_valid": valid[1],
+                "focus": np.int32(index),
+                "focus_name": FOCI[index] if index < len(FOCI) else "",
+                "focus_valid": valid[0],
+                "foveal_box": box[2],
+                "foveal_box_valid": valid[2],
+            }
         if self.memory is not None and "future_interaction_box" in outputs:
             self.memory.store(outputs["future_interaction_box"], outputs.get("future_interaction_box_valid", True))
         return outputs

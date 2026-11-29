@@ -9,6 +9,9 @@ For every frame t of every episode it writes, at 224x224:
   qual   - depth validity for both views, u8 [2,224,224]
 plus meta.parquet: episode/frame/task index, state, crop mode/bbox, future box (t+OFFSET) and its mask, and
 store.json with the task strings ("prompts", indexed by task_index; "prompt" is the first, for single-task readers).
+With boxes from build_focus_boxes.py, meta also holds `future_focus`: what the subtask at t+OFFSET looks at, an index
+into store.json "foci" (-1 where the future box is invalid), the target of a gaze model's focus output. --add-focus
+adds it to an existing store without rendering anything.
 Crop rendering and depth sampling reuse the official droid_foveation / foveavla functions unchanged.
 
 Run from the repo root with PYTHONPATH=src:packages/foveavla-client/src:examples/so101 (see README.md).
@@ -19,6 +22,7 @@ import av, numpy as np, pandas as pd
 
 sys.modules.setdefault("lmdb", types.ModuleType("lmdb"))  # repack_direct imports lmdb at module level; unused here
 from droid_foveation import repack_direct as rd  # noqa: E402
+from foveavla.policies.so101_policy import FOCI  # noqa: E402
 from foveavla.shared.fast_foundation_depth import _sample_aligned_depth  # noqa: E402
 
 OUT = 224
@@ -56,6 +60,39 @@ def decode(path, t0, n, fmt):
     for i in missing:  # repeat the previous frame for the (rare) dropped frame
         out[i] = out[i - 1] if i else next(x for x in out if x is not None)
     return out, len(missing)
+
+
+def future_focus(boxes_dir, episode, n):
+    """Per frame t: index in FOCI of what the subtask at t+OFFSET looks at; -1 without focus boxes or a valid box."""
+    out = np.full(n, -1, np.int64)
+    path, summary = f"{boxes_dir}/episode_{episode:03d}.parquet", f"{boxes_dir}/summary.csv"
+    if not (os.path.exists(path) and os.path.exists(summary)):
+        return out
+    B = pd.read_parquet(path)
+    if "phase" not in B:
+        return out
+    from build_focus_boxes import focus_name
+    task = pd.read_csv(summary).set_index("episode").task[episode]
+    names = np.array([FOCI.index(focus_name(task, p)) for p in B["phase"]])
+    valid = B["valid"].to_numpy()
+    out[: n - OFFSET] = np.where(valid[OFFSET:n], names[OFFSET:n], -1)
+    return out
+
+
+def add_focus(boxes_dir, out_dir):
+    meta = pd.read_parquet(f"{out_dir}/meta.parquet")
+    focus = np.full(len(meta), -1, np.int64)
+    for e, g in meta.groupby("episode_index"):
+        assert (g.frame_index.to_numpy() == np.arange(len(g))).all(), f"episode {e}: frames out of order"
+        focus[g.index.to_numpy()] = future_focus(boxes_dir, int(e), len(g))
+    assert not (focus >= 0)[~meta.future_mask.to_numpy()].any(), "focus where the future box is invalid"
+    meta["future_focus"] = focus
+    meta.to_parquet(f"{out_dir}/meta.parquet.tmp")
+    os.replace(f"{out_dir}/meta.parquet.tmp", f"{out_dir}/meta.parquet")
+    store = json.load(open(f"{out_dir}/store.json")) | {"foci": list(FOCI)}
+    json.dump(store, open(f"{out_dir}/store.json.tmp", "w"), indent=1)
+    os.replace(f"{out_dir}/store.json.tmp", f"{out_dir}/store.json")
+    print("future_focus:", pd.Series(focus).map(lambda k: FOCI[k] if k >= 0 else "-").value_counts().to_dict())
 
 
 def process(job):
@@ -112,7 +149,11 @@ def main():
     # Seeds the per-sample crop sampling; the drawer/red-block store used "so101_drawer".
     ap.add_argument("--key-prefix", default="so101_drawer")
     ap.add_argument("--no-wrist", action="store_true", help="skip the wrist view (FoveaVLA does not read it)")
+    ap.add_argument("--add-focus", action="store_true", help="only add future_focus to the store at --out")
     a = ap.parse_args()
+    if a.add_focus:
+        add_focus(a.boxes, a.out)
+        return
     os.makedirs(a.out, exist_ok=True)
     info = json.load(open(f"{a.root}/meta/info.json"))["features"]["observation.images.top_depth"]["info"]
     eps = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(f"{a.root}/meta/episodes/chunk-*/*.parquet"))])
@@ -143,13 +184,15 @@ def main():
     meta["state"] = df["observation.state"].to_numpy()
     meta["action"] = df["action"].to_numpy()
     meta["task_index"] = df["task_index"].to_numpy()
+    meta["future_focus"] = np.concatenate([future_focus(a.boxes, int(r["episode_index"]), int(r["length"]))
+                                           for _, r in eps.iterrows()])
     meta.to_parquet(f"{a.out}/meta.parquet")
     tasks = pd.read_parquet(f"{a.root}/meta/tasks.parquet")
     prompts = tasks.sort_values("task_index").index.tolist()
     assert sorted(tasks["task_index"]) == list(range(len(tasks))), "task_index must be 0..T-1"
     top = json.load(open(f"{a.root}/meta/info.json"))["features"]["observation.images.top"]["shape"]
     json.dump({"frames": N, "episodes": len(eps), "offset": OFFSET, "prompt": prompts[0], "prompts": prompts,
-               "key_prefix": a.key_prefix, "crop_args": vars(CROP_ARGS), "image_size": [top[1], top[0]]}, open(f"{a.out}/store.json", "w"), indent=1)
+               "key_prefix": a.key_prefix, "crop_args": vars(CROP_ARGS), "image_size": [top[1], top[0]], "foci": list(FOCI)}, open(f"{a.out}/store.json", "w"), indent=1)
     print("done", N)
 
 

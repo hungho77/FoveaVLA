@@ -57,8 +57,9 @@ class FoveaVLAConfig(_model.BaseModelConfig):
             raise ValueError("depth_image_keys must be a nonempty subset of image_keys")
         if not 0 <= self.depth_view_dropout_prob < 1:
             raise ValueError("depth_view_dropout_prob must be in [0, 1)")
-        if self.future_bbox_count not in (1, 2):
-            raise ValueError("FoveaVLA predicts one or two future boxes")
+        # One box per exterior view, or the three of a single-view gaze model (foveavla_client.gaze).
+        if self.future_bbox_count not in (1, 2, 3):
+            raise ValueError("FoveaVLA predicts one to three future boxes")
         if self.full_view_patch_rows is not None:
             start, stop = self.full_view_patch_rows
             if not 0 <= start < stop <= PATCH_GRID_SIZE:
