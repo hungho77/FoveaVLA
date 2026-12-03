@@ -10,8 +10,10 @@ For every frame t of every episode it writes, at 224x224:
 plus meta.parquet: episode/frame/task index, state, crop mode/bbox, future box (t+OFFSET) and its mask, and
 store.json with the task strings ("prompts", indexed by task_index; "prompt" is the first, for single-task readers).
 With boxes from build_focus_boxes.py, meta also holds `future_focus`: what the subtask at t+OFFSET looks at, an index
-into store.json "foci" (-1 where the future box is invalid), the target of a gaze model's focus output. --add-focus
-adds it to an existing store without rendering anything.
+into store.json "foci" (-1 where the future box is invalid), the target of a gaze model's focus output; and
+`gaze_point`: where the target of the subtask at t is, for the targets a client can measure (MEASURED: the two cubes,
+by colour), xy normalized to the top view, NaN elsewhere - the anchor of a reach model's actions
+(foveavla.shared.spatial.encode_reach). --add-focus adds both to an existing store without rendering anything.
 Crop rendering and depth sampling reuse the official droid_foveation / foveavla functions unchanged.
 
 Run from the repo root with PYTHONPATH=src:packages/foveavla-client/src:examples/so101 (see README.md).
@@ -27,6 +29,7 @@ from foveavla.shared.fast_foundation_depth import _sample_aligned_depth  # noqa:
 
 OUT = 224
 OFFSET = 8  # future box offset = replan interval (code default)
+MEASURED = ("red cube", "blue cube")  # foci with a locator on the client (foveavla_client.gaze.RED, BLUE)
 CROP_ARGS = argparse.Namespace(seed=0, context_scale=1.5, full_image_probability=0.10, jitter_probability=0.45,
                                jitter_center_fraction=0.25, jitter_scale_min=1.0, jitter_scale_max=4.0 / 3.0)
 # LeRobot depth dequantization (lerobot/datasets/depth_utils.py), parameters from meta/info.json
@@ -79,6 +82,29 @@ def future_focus(boxes_dir, episode, n):
     return out
 
 
+def gaze_points(boxes_dir, episode, n):
+    """Per frame t: where the target of the subtask at t is (xy normalized to the view) when it is one of MEASURED
+    and was located by colour; NaN otherwise. The point is the target itself from the first frame of the subtask,
+    not the window on its way there: a locator finds the target as soon as the focus changes."""
+    out = np.full((n, 2), np.nan, np.float32)
+    path, summary = f"{boxes_dir}/episode_{episode:03d}.parquet", f"{boxes_dir}/summary.csv"
+    if not (os.path.exists(path) and os.path.exists(summary)):
+        return out
+    B = pd.read_parquet(path)
+    if "phase" not in B:
+        return out
+    from build_focus_boxes import FOCUS, focus_name
+    row = pd.read_csv(summary).set_index("episode").loc[episode]
+    for phase in B["phase"].unique():
+        role = FOCUS[row.task][phase]
+        if focus_name(row.task, phase) not in MEASURED or row.get("from_tip") == role or f"{role}_x1" not in B:
+            continue
+        at = (B["phase"] == phase).to_numpy()[:n] & B["valid"].to_numpy()[:n]
+        box = B.loc[:, [f"{role}_{c}" for c in ("x1", "y1", "x2", "y2")]].to_numpy(np.float32)[:n]
+        out[at] = (box[at, :2] + box[at, 2:]) / 2
+    return out
+
+
 def add_focus(boxes_dir, out_dir):
     meta = pd.read_parquet(f"{out_dir}/meta.parquet")
     focus = np.full(len(meta), -1, np.int64)
@@ -87,12 +113,17 @@ def add_focus(boxes_dir, out_dir):
         focus[g.index.to_numpy()] = future_focus(boxes_dir, int(e), len(g))
     assert not (focus >= 0)[~meta.future_mask.to_numpy()].any(), "focus where the future box is invalid"
     meta["future_focus"] = focus
+    point = np.full((len(meta), 2), np.nan, np.float32)
+    for e, g in meta.groupby("episode_index"):
+        point[g.index.to_numpy()] = gaze_points(boxes_dir, int(e), len(g))
+    meta["gaze_point"] = list(point)
     meta.to_parquet(f"{out_dir}/meta.parquet.tmp")
     os.replace(f"{out_dir}/meta.parquet.tmp", f"{out_dir}/meta.parquet")
     store = json.load(open(f"{out_dir}/store.json")) | {"foci": list(FOCI)}
     json.dump(store, open(f"{out_dir}/store.json.tmp", "w"), indent=1)
     os.replace(f"{out_dir}/store.json.tmp", f"{out_dir}/store.json")
     print("future_focus:", pd.Series(focus).map(lambda k: FOCI[k] if k >= 0 else "-").value_counts().to_dict())
+    print(f"gaze_point: {np.isfinite(point[:, 0]).mean():.3f} of the frames")
 
 
 def process(job):
@@ -149,7 +180,8 @@ def main():
     # Seeds the per-sample crop sampling; the drawer/red-block store used "so101_drawer".
     ap.add_argument("--key-prefix", default="so101_drawer")
     ap.add_argument("--no-wrist", action="store_true", help="skip the wrist view (FoveaVLA does not read it)")
-    ap.add_argument("--add-focus", action="store_true", help="only add future_focus to the store at --out")
+    ap.add_argument("--add-focus", action="store_true",
+                    help="only add future_focus and gaze_point to the store at --out")
     a = ap.parse_args()
     if a.add_focus:
         add_focus(a.boxes, a.out)
@@ -186,6 +218,8 @@ def main():
     meta["task_index"] = df["task_index"].to_numpy()
     meta["future_focus"] = np.concatenate([future_focus(a.boxes, int(r["episode_index"]), int(r["length"]))
                                            for _, r in eps.iterrows()])
+    meta["gaze_point"] = list(np.concatenate([gaze_points(a.boxes, int(r["episode_index"]), int(r["length"]))
+                                              for _, r in eps.iterrows()]))
     meta.to_parquet(f"{a.out}/meta.parquet")
     tasks = pd.read_parquet(f"{a.root}/meta/tasks.parquet")
     prompts = tasks.sort_values("task_index").index.tolist()

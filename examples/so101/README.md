@@ -280,7 +280,9 @@ seen, and then held. `foveavla_so101_task2_gaze` and `foveavla_client.gaze` do t
    changes or the recall box moves away for two queries in a row, takes the median of the measurements since then as
    the gaze, and locks it once three agree; a locked gaze ignores measurements more than 15 px away (the cube being
    carried off, the hand in front of it). A measurement farther than half a foveal crop (90 px) from the recall box
-   is not trusted.
+   is not trusted - except that a locator which finds nothing there looks for the target in the whole view (for the
+   cubes: the largest blob of the colour of at least 300 px): the recall box is where the target was in training
+   episodes, and a target that is somewhere else is still the thing to look at.
 
 The three outputs are three groups of four location tokens (`future_bbox_count=3`; the focus is the box
 `[k/16, 1/4, (k+1)/16, 3/4]`), so the model code, the parameters and `pi05_base` are unchanged; the box loss weight
@@ -317,4 +319,76 @@ box = controller.update(frame, int(out["focus"]), out["future_interaction_box"],
 h, w = frame.shape[:2]
 region = None if box is None else (
     np.array(image_tools.resolve_foveal_crop_direct_bbox((h, w), box), np.float32) / [w, h, w, h])
+```
+
+### Reach model
+
+The actions of the models above do not depend on where the target is seen. Moving the blue cube by 30 px in the
+image and the depth while the hand carries the red cube to it (stack task, 5 held-out episodes, 24 edits) moves the
+end of the predicted chunk of `foveavla_so101_task2` by 0.07 of the shift: the hand goes where the cube was in the
+training episodes. `foveavla_so101_task2_reach` ties the action to the target the client measures:
+
+- **Outputs**: the focus and the recall box (`future_bbox_count=2`, no foveal box; the box loss weight is doubled).
+  The client locates the target (`GazeController.measured`) and sends it as `observation/gaze_point` (xy normalized
+  to the view; NaN or absent: no target).
+- **State** (9): joints, gripper, then how far the hand is from the line of sight to the target (camera x and y,
+  metres) and whether there is a target (`spatial.reach_state`).
+- **Actions** (9): joint deltas of pan, lift and elbow | the commanded hand relative to the line of sight (camera x,
+  y) and its move along the optical axis (metres; zero without a target) | wrist deltas, gripper
+  (`spatial.encode_reach`). Training hides the target for 15% of the samples that have one, so the model also works
+  without it (`--reach off`).
+- **Decoding** (`spatial.decode_reach`, in `SO101ReachActions`): the chunk starts on the joint deltas and goes onto
+  the anchored hand path within the 8 executed steps; pan, lift and elbow are solved for it. The anchored path counts
+  only near the target (`reach_homing=(0.10, 0.20)`: fully within 0.10 m of the line of sight, not beyond 0.20 m).
+  A model's anchored offsets are as coarse as their range is wide (0.33 m in camera x): on held-out episodes they
+  beat the joint deltas within 60 mm of the line of sight (hand error 10.9 against 13.4 mm) and lose beyond 120 mm
+  (23.9 against 17.9 mm).
+
+The labels are the store's `gaze_point` (`build_store.py --add-focus`; the two cubes, 24% of the frames; the handle,
+the drawer front and the place in the drawer have no locator). The state and the actions differ from the baseline's,
+so the norm stats are computed for this config.
+
+```bash
+python examples/so101/build_store.py --root $DATA --boxes boxes_focus --out $FOVEAVLA_SO101_TASK2_STORE --add-focus
+python scripts/compute_norm_stats.py --config-name foveavla_so101_task2_reach
+python scripts/train_pytorch.py foveavla_so101_task2_reach --exp-name task2_reach_bs128_6k \
+    --pytorch-weight-path /path/to/pi05_base_pytorch --no-wandb-enabled
+python examples/so101/eval_foveavla.py ... --config foveavla_so101_task2_reach --modes self,gt \
+    [--reach off] [--homing 0.06,0.12]
+```
+
+Checkpoint 5999 against checkpoint 5999 of `foveavla_so101_task2` on the 10 held-out episodes (1,131 queries; crops
+and target from the labels; hand error over the 8 executed steps; differences are per-episode means ± standard
+error):
+
+| | task2 | task2_reach | difference |
+|---|---|---|---|
+| End of the chunk follows a cube moved by 30 px | 0.07 | 0.66 (0.08 with the target hidden) | |
+| Hand error, 375 queries with a measured target (mm) | 12.8 | 11.9 | -1.24 ± 0.44 |
+| the same at the end of the chunk (mm) | 21.8 | 20.1 | -2.2 ± 0.9 |
+| Hand error, all queries (mm) | 12.6 | 12.3 | -0.24 ± 0.21 |
+| Hand error within 30 frames before a grasp or release (mm) | 7.6 | 7.1 | -0.5 ± 0.8 |
+| Executed-8 joint MAE, all queries (deg) | 1.91 | 1.97 | +0.06 ± 0.03 |
+
+The homing distances were found on 6 of the 10 held-out episodes; on the other 4 the hand error with a measured
+target falls by 0.9 mm. With the model's own gaze and the colour locators (`self`) the target is measured on 92% of
+the cube queries, 0.3-0.7 px from the label, and the hand error is 12.9 against 12.6 mm on all queries (+0.25 ±
+0.19). Open points: on the queries without a measured target (two thirds) the joint MAE is 0.08° higher than the
+baseline's; for the 8 frames before a subtask ends the focus already names the next target while the `gaze_point`
+label is still the current one, so a client sends a target there that training did not; and that the hand follows a
+displaced target is shown by editing images, not yet on the robot.
+
+On the robot (the focus indices are those of `so101_policy.FOCI`):
+
+```python
+from foveavla_client import gaze, image_tools
+controller = gaze.GazeController({1: gaze.RED, 2: gaze.BLUE}, use_foveal_box=False)
+box = None                                                      # controller.reset() at the start of an episode
+...
+crop = frame_224 if box is None else image_tools.extract_foveal_crop_direct(frame, box)
+point = controller.measured                                     # where the target was measured at the last query
+out = policy.infer({..., "observation/foveal_image": crop,
+                    "observation/gaze_point": np.full(2, np.nan, np.float32) if point is None else point})
+box = controller.update(frame, int(out["focus"]), out["future_interaction_box"])
+actions = out["actions"]                                        # absolute joint targets; execute the first 8
 ```

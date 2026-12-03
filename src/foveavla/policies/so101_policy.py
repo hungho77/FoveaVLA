@@ -1,7 +1,8 @@
 """SO101 inputs and outputs: five arm joints and the gripper; inputs are DroidInputs (state = joints + gripper),
 optionally with the motion image of the top view and with the spatial state (hand position and gaze offset in the
 robot frame). Outputs of a gaze model (foveavla_client.gaze) are split into the focus, the recall box and the foveal
-box."""
+box. A reach model's actions are anchored to the line of sight to a target the client measures
+(foveavla.shared.spatial.encode_reach); SO101ReachInputs / SO101ReachActions convert to and from joint targets."""
 
 import dataclasses
 import pathlib
@@ -146,11 +147,64 @@ class SO101SpatialInputs(transforms.DataTransformFn):
         return np.asarray(region, np.float32) / np.array([width, height, width, height], np.float32)
 
 
+class SO101ReachInputs(transforms.DataTransformFn):
+    """`inner` inputs for a reach model (foveavla.shared.spatial): the state gains the hand's offset from the line of
+    sight to the target and a flag for "there is a target", and absolute joint actions become reach actions (joint
+    deltas plus, with a target, the same hand positions relative to that line).
+
+    The target is `observation/gaze_point`: the pixel where the client measured what the subtask looks at (xy
+    normalized to the calibrated view), e.g. `GazeController.measured`. Without the entry, or with NaN or None,
+    there is no target: the state part and the anchored part of the actions are zero.
+    """
+
+    def __init__(
+        self,
+        inner: transforms.DataTransformFn,
+        calibration: spatial.Calibration | str | pathlib.Path = LEFTARM_CALIBRATION,
+    ):
+        self._inner = inner
+        self._calibration = (
+            calibration if isinstance(calibration, spatial.Calibration) else spatial.Calibration.load(calibration)
+        )
+
+    def __call__(self, data: dict) -> dict:
+        inputs = self._inner(data)
+        target = data.get("observation/gaze_point")
+        state = np.asarray(inputs["state"], np.float32)
+        inputs["state"] = np.concatenate([state, spatial.reach_state(self._calibration, state, target)], -1)
+        if "actions" in inputs:
+            inputs["actions"] = spatial.encode_reach(self._calibration, state, inputs["actions"], target)
+        return inputs
+
+
+class SO101ReachActions(transforms.DataTransformFn):
+    """Reach actions of the model back to absolute joint targets (five arm joints, gripper), with the line of sight
+    read from the state that SO101ReachInputs wrote. With a target the chunk starts on the joint deltas and is on
+    the anchored path from step `spatial.REACH_BLEND_STEPS` on; with `homing` (near, far; metres) only where the hand
+    is that near the line of sight."""
+
+    def __init__(
+        self,
+        calibration: spatial.Calibration | str | pathlib.Path = LEFTARM_CALIBRATION,
+        homing: tuple[float, float] | None = None,
+    ):
+        self._calibration = (
+            calibration if isinstance(calibration, spatial.Calibration) else spatial.Calibration.load(calibration)
+        )
+        self._homing = homing
+
+    def __call__(self, data: dict) -> dict:
+        if "actions" in data:
+            actions = spatial.decode_reach(self._calibration, data["state"], data["actions"], homing=self._homing)
+            data = {**data, "actions": actions}
+        return data
+
+
 @dataclasses.dataclass(frozen=True)
 class SO101Outputs(transforms.DataTransformFn):
     # Set (and shared with SO101SpatialInputs) to remember the returned box for the next query's gaze point.
     memory: BoxMemory | None = None
-    # The model is a gaze model: its three boxes are the focus, the recall box and the foveal box.
+    # The model is a gaze model: its boxes are the focus, the recall box and, when it has a third, the foveal box.
     gaze: bool = False
 
     def __call__(self, data: dict) -> dict:
@@ -170,9 +224,9 @@ class SO101Outputs(transforms.DataTransformFn):
                 "focus": np.int32(index),
                 "focus_name": FOCI[index] if index < len(FOCI) else "",
                 "focus_valid": valid[0],
-                "foveal_box": box[2],
-                "foveal_box_valid": valid[2],
             }
+            if len(box) > 2:
+                outputs |= {"foveal_box": box[2], "foveal_box_valid": valid[2]}
         if self.memory is not None and "future_interaction_box" in outputs:
             self.memory.store(outputs["future_interaction_box"], outputs.get("future_interaction_box_valid", True))
         return outputs

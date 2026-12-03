@@ -30,9 +30,14 @@ the foveal box is from the label: whether the model measures where the target is
 holds the focus, and the centre error in pixels of the recall box, of the foveal box and of the gaze (the box the next
 crop uses); summary.json adds their medians per mode and per focus.
 
+A reach model (foveavla.shared.spatial.encode_reach) also gets the pixel where the target was measured: in the self
+mode what the GazeController measured (its locators), in the other modes the store's gaze point (the labelled cube);
+--reach off sends none, so the model acts by joint deltas everywhere. The csv says per query whether the actions were
+anchored to a target. hand_end_mm is the hand error at the last step of the chunk.
+
 Run from the repo root with PYTHONPATH=src:packages/foveavla-client/src:examples/so101 (see README.md).
 """
-import argparse, glob, json, os
+import argparse, dataclasses, glob, json, os
 import numpy as np, pandas as pd
 
 import build_store as bs
@@ -59,7 +64,7 @@ def iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
-def obs_for(img, depth, dvalid, state, prompt, box, earlier=None, motion_on=True, gaze_on=True):
+def obs_for(img, depth, dvalid, state, prompt, box, earlier=None, motion_on=True, gaze_on=True, point=None):
     if box is None:
         mode, cb = rd.CROP_MODE_FULL, (0, 0, img.shape[1], img.shape[0])
     else:
@@ -70,7 +75,8 @@ def obs_for(img, depth, dvalid, state, prompt, box, earlier=None, motion_on=True
     cd, cv = (fd, fv) if mode == rd.CROP_MODE_FULL else _sample_aligned_depth(depth, dvalid, bs.OUT, crop_bbox=cb)
     region = np.asarray(cb, np.float32) / np.tile(np.asarray(img.shape[1::-1], np.float32), 2)
     extra = {"observation/foveal_region": np.full(4, np.nan, np.float32) if mode == rd.CROP_MODE_FULL else region,
-             "observation/gaze_mask": gaze_on}
+             "observation/gaze_mask": gaze_on,
+             "observation/gaze_point": np.full(2, np.nan, np.float32) if point is None else np.asarray(point, np.float32)}
     if earlier is not None:
         extra |= {"observation/motion_image": _motion.motion_image(full, rd.resize_with_pad(earlier, bs.OUT)),
                  "observation/motion_image_mask": motion_on}
@@ -104,11 +110,17 @@ def main():
     ap.add_argument("--locators", choices=("on", "off"), default="on", help="gaze models: colour locators of the cubes")
     ap.add_argument("--foveal-box", choices=("on", "off"), default="on", help="gaze models: correct with the foveal box")
     ap.add_argument("--shift", type=float, default=45.0, help="gaze models, shift mode: largest crop offset in pixels")
+    ap.add_argument("--reach", choices=("on", "off"), default="on", help="off: no measured target (reach models)")
+    ap.add_argument("--homing", default=None, help="reach models: near,far in metres (the config's reach_homing)")
     a = ap.parse_args()
     cfg = _config.get_config(a.config)
+    if a.homing:
+        homing = tuple(float(v) for v in a.homing.split(","))
+        cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, reach_homing=homing))
     policy = policy_config.create_trained_policy(cfg, a.checkpoint)
     has_motion = getattr(cfg.model, "motion_image_key", None) is not None
     is_gaze = bool(getattr(cfg.data, "gaze_targets", False))
+    is_reach = getattr(cfg.data, "reach_calibration", None) is not None
     rng = np.random.default_rng(0)
     calibration = _spatial.Calibration.load(so101_policy.LEFTARM_CALIBRATION)
     events = {}
@@ -139,6 +151,7 @@ def main():
         gt_box = B[["x1", "y1", "x2", "y2"]].to_numpy(np.float32)
         gt_valid = B["valid"].to_numpy()
         focus_true = bs.future_focus(a.boxes, e, n)
+        gaze_point = bs.gaze_points(a.boxes, e, n)
         shape = vids["top"][0].shape
         for mode in a.modes.split(","):
             if mode == "shift" and not is_gaze:
@@ -154,14 +167,20 @@ def main():
                     c = np.clip((box[:2] + box[2:]) / 2 + rng.uniform(-a.shift, a.shift, 2) / shape[1::-1], half, 1 - half)
                     box = np.concatenate([c - half, c + half]).astype(np.float32)
                 earlier = vids["top"][max(t - a.motion_lag, 0)] if has_motion else None
+                point = None
+                if is_reach and a.reach == "on":
+                    point = controller.measured if mode == "self" else gaze_point[t]
+                    point = None if point is None or not np.all(np.isfinite(point)) else point
                 obs = obs_for(vids["top"][t], depth, dvalid, state[t], prompt, box, earlier, a.motion == "on",
-                              a.gaze == "on")
+                              a.gaze == "on", point)
                 out = policy.infer(obs)
                 chunk = np.asarray(out["actions"])
                 target = action[np.minimum(np.arange(t, t + len(chunk)), n - 1)]
                 err = np.abs(chunk - target)
                 hand_err = 1000 * np.linalg.norm(calibration.hand(chunk[:, :5]) - calibration.hand(target[:, :5]), axis=-1)
-                hand = dict(hand_mm=float(hand_err[:REPLAN].mean()), near=False)
+                hand = dict(hand_mm=float(hand_err[:REPLAN].mean()), hand_end_mm=float(hand_err[-1]), near=False)
+                if is_reach:
+                    hand["anchored"] = point is not None
                 for name, frame in events.get(e, {}).items():
                     if 0 <= frame - t < len(chunk):
                         hand |= {f"{name}_mm": float(hand_err[frame - t]), f"{name}_steps": frame - t}
@@ -176,7 +195,7 @@ def main():
                     # The recall box drives the gaze as before; the controller corrects and holds it.
                     region = obs["observation/foveal_region"]
                     region = region if np.all(np.isfinite(region)) else None
-                    foveal = np.asarray(out["foveal_box"], np.float32) if bool(out["foveal_box_valid"]) else None
+                    foveal = np.asarray(out["foveal_box"], np.float32) if bool(out.get("foveal_box_valid", False)) else None
                     focus = int(out["focus"])
                     target = centre_px(gt_box[f], shape) if labelled else None
                     dist = lambda b: float(np.hypot(*(centre_px(b, shape) - target))) if labelled and b is not None else np.nan  # noqa: E731
@@ -207,7 +226,12 @@ def main():
     result = {"checkpoint": a.checkpoint, "episodes": list(a.episodes), "replan": REPLAN, "summary": summary}
     hand = {}
     for m, g in R.groupby("mode"):
-        hand[m] = {"all": float(g.hand_mm.mean()), "near": float(g.hand_mm[g.near].mean()) if g.near.any() else None}
+        hand[m] = {"all": float(g.hand_mm.mean()), "near": float(g.hand_mm[g.near].mean()) if g.near.any() else None,
+                   "end": float(g.hand_end_mm.mean())}
+        if is_reach:
+            hand[m] |= {"anchored_share": float(g.anchored.mean())} | {
+                f"{key}_{name}": float(g.loc[g.anchored == flag, col].mean()) if (g.anchored == flag).any() else None
+                for flag, name in ((True, "anchored"), (False, "free")) for key, col in (("all", "hand_mm"), ("end", "hand_end_mm"))}
         for name in ("grasp", "release"):
             if f"{name}_mm" in g:
                 k = g[f"{name}_steps"]
@@ -219,6 +243,8 @@ def main():
         result["motion"] = {"lag": a.motion_lag, "stream": a.motion}
     if getattr(cfg.data, "spatial_calibration", None) is not None:
         result["gaze"] = a.gaze
+    if is_reach:
+        result["reach"] = a.reach
     if is_gaze:
         R["focus_ok"] = (R.focus == R.focus_true).where(R.focus_true >= 0)
         R["focus_name"] = R.focus_true.map(lambda k: so101_policy.FOCI[k] if k >= 0 else "-")

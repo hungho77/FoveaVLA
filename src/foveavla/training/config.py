@@ -84,6 +84,10 @@ class DataConfig:
     so101_gaze_dropout: float | None = None
     # The future box becomes the three boxes of a gaze model (focus, recall box, foveal box).
     so101_gaze_targets: bool = False
+    # False: a gaze model without the foveal box (two boxes).
+    so101_foveal_box: bool = True
+    # Share of the training samples whose measured target is hidden; None when the actions are not reach actions.
+    so101_target_dropout: float | None = None
 
 
 class GroupFactory(Protocol):
@@ -271,17 +275,32 @@ class SO101FovealDataConfig(DataConfigFactory):
     # subtask looks at (an index into so101_policy.FOCI) and the future box in the frame of its foveal crop. Needs a
     # model with three future boxes and a store with `future_focus`.
     gaze_targets: bool = False
+    # With gaze_targets: False leaves the foveal box out (two future boxes). The client then corrects the gaze with
+    # its locators alone.
+    foveal_box: bool = True
+    # Train a reach model (foveavla.shared.spatial.encode_reach): where the client measures the target of the subtask
+    # (the store's `gaze_point`), the action also says where the commanded hand is relative to the line of sight to
+    # it, and the state says how far the hand is from that line. Elsewhere the actions are joint deltas alone. Set
+    # to the arm-and-camera calibration.
+    reach_calibration: str | None = None
+    # Training hides the measured target for this share of the samples that have one.
+    target_dropout: float = 0.15
+    # Decoding (spatial.decode_reach): the anchored path counts fully where the hand is within the first distance
+    # (metres) of the line of sight to the target, not at all beyond the second. None: at any distance.
+    reach_homing: tuple[float, float] | None = None
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         if self.store_dir is None:
             raise ValueError("Set the SO101 store directory")
-        boxes = 3 if self.gaze_targets else 1
+        boxes = (3 if self.foveal_box else 2) if self.gaze_targets else 1
         if model_config.future_bbox_count != boxes or model_config.image_keys != ("base_0_rgb", "left_wrist_0_rgb"):
             raise ValueError(
                 "The SO101 store has one top camera: one full view, one foveal crop, and one future box "
-                "(three with gaze_targets)"
+                "(three with gaze_targets, two when it has no foveal box)"
             )
+        if self.reach_calibration is not None and self.spatial_calibration is not None:
+            raise ValueError("The reach state and the spatial state are not combined")
         has_motion = getattr(model_config, "motion_image_key", None) is not None
         if has_motion and model_config.motion_image_key != so101_policy.MOTION_IMAGE_KEY:
             raise ValueError(f"The SO101 motion image is stored under '{so101_policy.MOTION_IMAGE_KEY}'")
@@ -305,10 +324,17 @@ class SO101FovealDataConfig(DataConfigFactory):
             memory = so101_policy.BoxMemory()
             inputs = so101_policy.SO101SpatialInputs(inputs, self.spatial_calibration, memory)
             outputs = so101_policy.SO101Outputs(memory, gaze=self.gaze_targets)
-        data_transforms = _transforms.Group(
-            inputs=[inputs, _transforms.DeltaActions(_transforms.make_bool_mask(5, -1))],
-            outputs=[_transforms.AbsoluteActions(_transforms.make_bool_mask(5, -1)), outputs],
-        )
+        if self.reach_calibration is not None:
+            keys.append("observation/gaze_point")
+            data_transforms = _transforms.Group(
+                inputs=[so101_policy.SO101ReachInputs(inputs, self.reach_calibration)],
+                outputs=[so101_policy.SO101ReachActions(self.reach_calibration, self.reach_homing), outputs],
+            )
+        else:
+            data_transforms = _transforms.Group(
+                inputs=[inputs, _transforms.DeltaActions(_transforms.make_bool_mask(5, -1))],
+                outputs=[_transforms.AbsoluteActions(_transforms.make_bool_mask(5, -1)), outputs],
+            )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform({k: k for k in keys})]),
@@ -319,6 +345,8 @@ class SO101FovealDataConfig(DataConfigFactory):
             so101_motion_lag=self.motion_lag if has_motion else None,
             so101_gaze_dropout=self.gaze_dropout if self.spatial_calibration is not None else None,
             so101_gaze_targets=self.gaze_targets,
+            so101_foveal_box=self.foveal_box,
+            so101_target_dropout=self.target_dropout if self.reach_calibration is not None else None,
         )
 
 
@@ -696,6 +724,41 @@ _so101_task2_gaze_config = dataclasses.replace(
     },
 )
 
+# foveavla_so101_task2 with the hand following the eye by construction. The model says what the subtask looks at and
+# recalls where (two groups of location tokens; no foveal box: measured in the fovea by the model it did not hold on
+# new episodes). The client finds the named target with a locator (GazeController: the cubes, by colour) and sends the
+# pixel; for such a target the action says, next to the joint deltas, where the commanded hand is relative to the
+# line of sight to it (foveavla.shared.spatial.encode_reach), and the decoded chunk goes from the joint deltas onto
+# that anchored path within the steps that are executed, so the hand moves with the measured target. For the other
+# foci and without a measurement the actions are the joint deltas of foveavla_so101_task2. No new parameters; the box
+# loss weight is doubled so that each token weighs as in foveavla_so101_task2.
+_so101_task2_reach_config = dataclasses.replace(
+    _so101_task2_config,
+    name="foveavla_so101_task2_reach",
+    model=dataclasses.replace(
+        _so101_task2_config.model,
+        future_bbox_count=2,
+        bbox_loss_weight=2 * _so101_task2_config.model.bbox_loss_weight,
+    ),
+    data=dataclasses.replace(
+        _so101_task2_config.data,
+        gaze_targets=True,
+        foveal_box=False,
+        reach_calibration=str(so101_policy.LEFTARM_CALIBRATION),
+        # On held-out episodes the anchored path is the more accurate one within about 0.1 m of the line of sight
+        # and the less accurate one beyond 0.12 m (in camera x, where its range is widest).
+        reach_homing=(0.10, 0.20),
+    ),
+    policy_metadata=_so101_task2_config.policy_metadata
+    | {
+        "model_name": "FoveaVLA-Single-SO101-Task2-Reach",
+        "gaze_outputs": "focus+recall_box_v1",
+        "foci": so101_policy.FOCI,
+        "reach_actions": "joint_delta3|sight_offset_xy+depth_delta|wrist_delta2+gripper_v2",
+        "reach_target": "observation/gaze_point",
+    },
+)
+
 _CONFIGS_DICT = {
     config.name: config
     for config in (
@@ -709,6 +772,7 @@ _CONFIGS_DICT = {
         _so101_task2_motion_config,
         _so101_task2_spatial_config,
         _so101_task2_gaze_config,
+        _so101_task2_reach_config,
     )
 }
 CONFIG_NAMES = tuple(_CONFIGS_DICT)

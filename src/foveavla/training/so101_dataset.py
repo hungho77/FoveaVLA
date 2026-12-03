@@ -17,7 +17,12 @@ share of the samples, so the policy also works without it.
 With `gaze_targets` the future interaction box becomes the three boxes of a gaze model (foveavla_client.gaze): the
 focus of the subtask at t+offset (the store's `future_focus`), the future box in the full view, and the same box in
 the frame of the sample's foveal crop. The last one is masked where the crop is the full view or the box centre is
-outside the crop.
+outside the crop; with `foveal_box=False` it is left out (two boxes).
+
+With `target_dropout` set (a probability) each sample carries `observation/gaze_point`, the store's `gaze_point`:
+where the target of its subtask is, for targets a client can measure (xy normalized to the view, NaN where there is
+none), the anchor of a reach model's actions (foveavla.shared.spatial.encode_reach). It is NaN for a further
+`target_dropout` share of the samples that have one, so the policy also acts without a measured target.
 """
 
 from collections.abc import Iterator, Sequence
@@ -48,6 +53,8 @@ class SO101FovealBatchDataset:
         motion_lag: tuple[int, int] | None = None,
         gaze_dropout: float | None = None,
         gaze_targets: bool = False,
+        foveal_box: bool = True,
+        target_dropout: float | None = None,
     ):
         root = pathlib.Path(store_dir)
         self._arrays = {k: np.load(root / f"{k}.npy", mmap_mode="r") for k in ("full", "crop", "depth", "qual")}
@@ -70,7 +77,12 @@ class SO101FovealBatchDataset:
         self._first = pd.Series(np.arange(len(meta))).groupby(episode).transform("min").to_numpy()
         self._motion_lag = motion_lag
         self._gaze_dropout = gaze_dropout
-        if gaze_dropout is not None or gaze_targets:
+        self._target_dropout = target_dropout
+        if target_dropout is not None:
+            if "gaze_point" not in meta:
+                raise ValueError(f"{root} has no gaze_point: run examples/so101/build_store.py --add-focus")
+            self._gaze_point = np.stack(meta["gaze_point"].to_numpy()).astype(np.float32)
+        if gaze_dropout is not None or (gaze_targets and foveal_box):
             region = np.stack(meta["crop_bbox"].to_numpy()).astype(np.float32)  # source pixels
             full = meta["crop_mode"].to_numpy() == _CROP_MODE_FULL
             # Stores built before "image_size" was recorded: the full-view crops span the whole image.
@@ -81,13 +93,13 @@ class SO101FovealBatchDataset:
             if "future_focus" not in meta:
                 raise ValueError(f"{root} has no future_focus: run examples/so101/build_store.py --add-focus")
             focus = meta["future_focus"].to_numpy()
-            boxes = np.zeros((len(meta), 3, 4), np.float32)
-            masks = np.zeros((len(meta), 3), bool)
+            boxes = np.zeros((len(meta), 3 if foveal_box else 2, 4), np.float32)
+            masks = np.zeros(boxes.shape[:2], bool)
             boxes[:, 1], masks[:, 1] = self._future_box, self._future_mask
             for i in np.flatnonzero(self._future_mask):
                 if focus[i] >= 0:
                     boxes[i, 0], masks[i, 0] = gaze.focus_to_box(int(focus[i])), True
-                foveal = gaze.to_foveal_frame(self._future_box[i], self._region[i])
+                foveal = gaze.to_foveal_frame(self._future_box[i], self._region[i]) if foveal_box else None
                 if foveal is not None:
                     boxes[i, 2], masks[i, 2] = foveal, True
             self._future_box, self._future_mask = boxes, masks
@@ -137,4 +149,8 @@ class SO101FovealBatchDataset:
             region = self._region[idx].copy()
             region[self._rng.random(len(idx)) < self._gaze_dropout] = np.nan
             batch["observation/foveal_region"] = region
+        if self._target_dropout is not None:
+            point = self._gaze_point[idx].copy()
+            point[self._rng.random(len(idx)) < self._target_dropout] = np.nan
+            batch["observation/gaze_point"] = point
         return batch

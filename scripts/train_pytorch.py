@@ -67,7 +67,7 @@ def lr_at(schedule, step: int) -> float:
         init = peak / (warmup + 1)
         return init + (peak - init) * step / warmup
     progress = min(1.0, (step - warmup) / max(1, decay_steps - warmup))
-    return end + (peak - end) * 0.5 * (1 + np.cos(np.pi * progress))
+    return float(end + (peak - end) * 0.5 * (1 + np.cos(np.pi * progress)))
 
 
 class BatchIterator:
@@ -192,7 +192,9 @@ def main(config: _config.TrainConfig):
         ema = [p.detach().to(torch.float32).clone() for p in params]
     step = 0
     if start is not None:
-        optimizer.load_state_dict(torch.load(ckpt_dir / str(start) / "train_state/optimizer.pt", map_location=device))
+        # The trainer's own file. Not weights_only: states saved before `lr_at` returned a float hold numpy scalars.
+        state_path = ckpt_dir / str(start) / "train_state/optimizer.pt"
+        optimizer.load_state_dict(torch.load(state_path, map_location=device, weights_only=False))
         if ema is not None:
             saved = safetensors.torch.load_file(str(ckpt_dir / str(start) / "model.safetensors"), device=str(device))
             ema = [saved[n].to(torch.float32) for n, _ in model.named_parameters()]

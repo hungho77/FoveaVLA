@@ -104,6 +104,8 @@ def create_rlds_dataset(
             motion_lag=data_config.so101_motion_lag,
             gaze_dropout=data_config.so101_gaze_dropout,
             gaze_targets=data_config.so101_gaze_targets,
+            foveal_box=data_config.so101_foveal_box,
+            target_dropout=data_config.so101_target_dropout,
             shuffle=shuffle,
             repeat=repeat,
             seed=seed,
