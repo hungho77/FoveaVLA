@@ -759,6 +759,23 @@ _so101_task2_reach_config = dataclasses.replace(
     },
 )
 
+# foveavla_so101_task2_reach trained on windows that are on the target from the first frame of a subtask
+# (build_focus_boxes.py --saccade 1): the eye is on the target before the hand leaves for it, which is also what the
+# client's GazeController does with a measured target. The windows of foveavla_so101_task2 move there over 30 frames,
+# with the hand, and a model trained on them takes a foveal image of the target for "the hand is there" (it needs
+# GazeController(glide=3.75)). Same episodes, states and actions, so the same norm stats.
+_SO101_TASK2_SACCADE_STORE = os.environ.get(
+    "FOVEAVLA_SO101_TASK2_SACCADE_STORE",
+    "/mnt/data/sftp/data/hunght23/DATA_ZOO/so101_leftarm_task3_v30/foveavla_store_focus5",
+)
+_so101_task2_saccade_config = dataclasses.replace(
+    _so101_task2_reach_config,
+    name="foveavla_so101_task2_saccade",
+    data=dataclasses.replace(_so101_task2_reach_config.data, store_dir=_SO101_TASK2_SACCADE_STORE),
+    policy_metadata=_so101_task2_reach_config.policy_metadata
+    | {"model_name": "FoveaVLA-Single-SO101-Task2-Saccade", "gaze_windows": "on_target_from_subtask_start"},
+)
+
 _CONFIGS_DICT = {
     config.name: config
     for config in (
@@ -773,6 +790,7 @@ _CONFIGS_DICT = {
         _so101_task2_spatial_config,
         _so101_task2_gaze_config,
         _so101_task2_reach_config,
+        _so101_task2_saccade_config,
     )
 }
 CONFIG_NAMES = tuple(_CONFIGS_DICT)

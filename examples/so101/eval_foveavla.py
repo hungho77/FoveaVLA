@@ -112,6 +112,9 @@ def main():
     ap.add_argument("--shift", type=float, default=45.0, help="gaze models, shift mode: largest crop offset in pixels")
     ap.add_argument("--reach", choices=("on", "off"), default="on", help="off: no measured target (reach models)")
     ap.add_argument("--homing", default=None, help="reach models: near,far in metres (the config's reach_homing)")
+    ap.add_argument("--glide", type=float, default=0.0, help="gaze models: queries over which the box moves to a measured target")
+    ap.add_argument("--search", choices=("on", "off"), default="on", help="gaze models: locators look in the whole view")
+    ap.add_argument("--noise-seed", type=int, default=None, help="draw the action noise of each query from this seed")
     a = ap.parse_args()
     cfg = _config.get_config(a.config)
     if a.homing:
@@ -158,7 +161,7 @@ def main():
                 continue
             prev, errs = None, []
             controller = _gaze.GazeController(LOCATORS if a.locators == "on" else None,
-                                              use_foveal_box=a.foveal_box == "on")
+                                              use_foveal_box=a.foveal_box == "on", search=a.search == "on", glide=a.glide)
             for t in range(0, n, REPLAN):
                 depth, dvalid = bs.dequantize(vids["top_depth"][t], info)
                 box = prev if mode == "self" else (gt_box[t] if gt_valid[t] and mode != "full" else None)
@@ -173,7 +176,11 @@ def main():
                     point = None if point is None or not np.all(np.isfinite(point)) else point
                 obs = obs_for(vids["top"][t], depth, dvalid, state[t], prompt, box, earlier, a.motion == "on",
                               a.gaze == "on", point)
-                out = policy.infer(obs)
+                noise = None
+                if a.noise_seed is not None:  # the same noise for a query in every mode and run: paired comparisons
+                    noise = np.random.default_rng([a.noise_seed, e, t]).standard_normal(
+                        (cfg.model.action_horizon, cfg.model.action_dim)).astype(np.float32)
+                out = policy.infer(obs, noise=noise)
                 chunk = np.asarray(out["actions"])
                 target = action[np.minimum(np.arange(t, t + len(chunk)), n - 1)]
                 err = np.abs(chunk - target)

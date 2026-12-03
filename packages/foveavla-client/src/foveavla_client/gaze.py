@@ -20,7 +20,10 @@ outputs and returns the box to crop the next foveal image with:
   * a locator that finds nothing near the recall box is asked to look in the whole view: the recall box is where the
     target was in training episodes, and a target that is somewhere else is still the thing to look at;
   * the gaze is the median of the measurements, and once a few agree it is locked: later measurements that disagree
-    (the object is being carried away, or is hidden by the hand) are ignored until the next fixation.
+    (the object is being carried away, or is hidden by the hand) are ignored until the next fixation;
+  * with `glide`, the box moves to a measured target over that many queries instead of at once: for a model whose
+    training windows did so (build_focus_boxes.py --saccade 30: 3.75 queries of 8 frames). Such a model reads from
+    a foveal image of the target that the hand is there. The measurement itself (`measured`) is not delayed.
 
 All boxes are xyxy, normalized to the view they refer to.
 """
@@ -154,12 +157,14 @@ class GazeController:
         release: float = 15.0,
         use_foveal_box: bool = True,
         search: bool = True,
+        glide: float = 0.0,
     ):
         self._locators = dict(locators or {})
         self._saccade, self._gate = saccade, gate
         self._lock_count, self._lock_radius, self._release = lock_count, lock_radius, release
         self._use_foveal_box = use_foveal_box
         self._search = search  # a locator that finds nothing near the recall box looks in the whole view
+        self._glide = glide  # queries over which the box moves from the last fixation to a measured target
         self.reset()
 
     def reset(self) -> None:
@@ -169,6 +174,8 @@ class GazeController:
         self._recalls: list[np.ndarray] = []
         self._measurements: list[np.ndarray] = []
         self._away = 0
+        self._age = 0  # queries of this fixation
+        self._origin: np.ndarray | None = None  # where the box was when this fixation started (xy normalized)
         self._gaze: np.ndarray | None = None  # centre, pixels
         self.box: np.ndarray | None = None  # the box last returned
         # Where the target was measured to be (xy normalized to the view): the median of the measurements of this
@@ -202,6 +209,8 @@ class GazeController:
         if self._gaze is None or focus != self.focus or self._away >= 2:
             self.focus, self.locked, self.source = focus, False, "recall"
             self._recalls, self._measurements, self._away, self.measured = [], [], 0, None
+            self._age, self._origin = 0, None if self.box is None else (self.box[:2] + self.box[2:]) / 2
+        self._age += 1
         if self._away == 0:
             self._recalls.append(recall)
         reference = np.median(self._recalls, 0)
@@ -232,7 +241,12 @@ class GazeController:
             self._gaze = reference
 
         half = np.minimum((recall_box[2:] - recall_box[:2]) / 2, 0.5)
-        centre = np.clip(self._gaze / size, half, 1 - half)
+        centre = self._gaze / size
+        if self._measurements and self._origin is not None and self._age - 0.5 < self._glide:
+            # The recall box of such a model moves by itself; a measured target is there at once.
+            part = (self._age - 0.5) / self._glide
+            centre = self._origin + part * part * (3 - 2 * part) * (centre - self._origin)
+        centre = np.clip(centre, half, 1 - half)
         self.box = np.concatenate([centre - half, centre + half]).astype(np.float32)
         return self.box
 

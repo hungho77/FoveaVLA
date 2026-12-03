@@ -138,7 +138,8 @@ The union boxes above jump in size (they stretch with the hand-to-object distanc
 mostly because a gripper label was dropped. `build_focus_boxes.py` builds the boxes differently: every subtask looks at
 one target with a fixed window that does not include the gripper (100 px of the 640×360 view for a cube, 120 px for a
 drawer focus, 125 px for the pot; `build_store.py` crops 1.5× that). At a subtask boundary the window moves to the next
-target over 30 frames, eased, starting at the boundary, so a grasp or release is finished before the eye leaves it.
+target over 30 frames, eased, starting at the boundary, so a grasp or release is finished before the eye leaves it
+(`--saccade 1`: it is on the next target from the first frame of the subtask, see the reach model below).
 
 | task | subtask → focus |
 |---|---|
@@ -283,6 +284,8 @@ seen, and then held. `foveavla_so101_task2_gaze` and `foveavla_client.gaze` do t
    is not trusted - except that a locator which finds nothing there looks for the target in the whole view (for the
    cubes: the largest blob of the colour of at least 300 px): the recall box is where the target was in training
    episodes, and a target that is somewhere else is still the thing to look at.
+   With `glide=3.75` the box moves to a measured target over that many queries, as the windows of the training
+   labels do (30 frames), instead of at once; `measured` is not delayed.
 
 The three outputs are three groups of four location tokens (`future_bbox_count=3`; the focus is the box
 `[k/16, 1/4, (k+1)/16, 3/4]`), so the model code, the parameters and `pi05_base` are unchanged; the box loss weight
@@ -371,18 +374,47 @@ error):
 | Executed-8 joint MAE, all queries (deg) | 1.91 | 1.97 | +0.06 ± 0.03 |
 
 The homing distances were found on 6 of the 10 held-out episodes; on the other 4 the hand error with a measured
-target falls by 0.9 mm. With the model's own gaze and the colour locators (`self`) the target is measured on 92% of
-the cube queries, 0.3-0.7 px from the label, and the hand error is 12.9 against 12.6 mm on all queries (+0.25 ±
-0.19). Open points: on the queries without a measured target (two thirds) the joint MAE is 0.08° higher than the
-baseline's; for the 8 frames before a subtask ends the focus already names the next target while the `gaze_point`
-label is still the current one, so a client sends a target there that training did not; and that the hand follows a
-displaced target is shown by editing images, not yet on the robot.
+target falls by 0.9 mm.
+
+With the model's own gaze and the colour locators (`self`) the target is measured on 94% of the cube queries, 0.3-0.7
+px from the label - and the client has to move its box the way the training windows moved. Those go to the next
+target over 30 frames, so in training a foveal image of the target means that the hand is nearly there; a
+`GazeController` puts the box on a measured target at once, and at the first query of a reach for the blue cube the
+hand error is then about 50 mm (about 10 mm with the crops of the labels). `glide=3.75` (30 frames in queries)
+removes that. Same action noise per query in every run (`--noise-seed 0`), differences to `foveavla_so101_task2` in
+mm, per-episode mean ± standard error:
+
+| `self`, hand error against task2 (mm) | `search=False` | whole-view search | search, `glide=3.75` |
+|---|---|---|---|
+| First query after the focus went to a cube (15) | +0.1 ± 1.1 | +7.9 ± 3.0 | +0.1 ± 0.9 |
+| Queries with a target label (375) | +0.0 ± 0.7 | +0.0 ± 0.5 | -0.3 ± 0.6 |
+| All queries (1,131; task2: 12.7) | +0.1 ± 0.3 | +0.1 ± 0.2 | -0.0 ± 0.2 |
+
+Open points: on the queries without a measured target (two thirds) the joint MAE is 0.07° higher than the
+baseline's; in the first second of a reach for a cube the model is still 2-3 mm worse than the baseline with its own
+gaze; and that the hand follows a displaced target is shown by editing images, not yet on the robot.
+
+`foveavla_so101_task2_saccade` is the same model trained on windows that are on the next target from the first frame
+of a subtask (`build_focus_boxes.py --saccade 1`, a store of its own; states, actions and target labels are those of
+the reach config, so are the norm stats): the eye is on the target before the hand leaves for it, which is what the
+controller does without `glide`.
+
+```bash
+python examples/so101/build_focus_boxes.py ... --saccade 1 --out boxes_focus5
+python examples/so101/build_store.py --root $DATA --boxes boxes_focus5 --out $FOVEAVLA_SO101_TASK2_SACCADE_STORE \
+    --key-prefix so101_task3 --no-wrist
+cp -r assets/foveavla_so101_task2_reach assets/foveavla_so101_task2_saccade
+python scripts/train_pytorch.py foveavla_so101_task2_saccade --exp-name task2_saccade_bs128_6k \
+    --pytorch-weight-path /path/to/pi05_base_pytorch --no-wandb-enabled
+python examples/so101/eval_foveavla.py ... --boxes boxes_focus5 --config foveavla_so101_task2_saccade --noise-seed 0
+```
 
 On the robot (the focus indices are those of `so101_policy.FOCI`):
 
 ```python
 from foveavla_client import gaze, image_tools
-controller = gaze.GazeController({1: gaze.RED, 2: gaze.BLUE}, use_foveal_box=False)
+# glide=3.75 for foveavla_so101_task2_reach (windows that move for 30 frames); none for ..._saccade
+controller = gaze.GazeController({1: gaze.RED, 2: gaze.BLUE}, use_foveal_box=False, glide=3.75)
 box = None                                                      # controller.reset() at the start of an episode
 ...
 crop = frame_224 if box is None else image_tools.extract_foveal_crop_direct(frame, box)

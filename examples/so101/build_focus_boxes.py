@@ -4,7 +4,9 @@ build_boxes.py takes the union of the gripper and object boxes, so the box grows
 the hand and the object and inherits every frame-to-frame error of the gripper labels. Here the window does not contain
 the gripper on purpose: it sits on the object the current subtask is about (the hand enters it when it gets there) and
 it has one size per focus. At a subtask boundary the window moves to the next target over --saccade frames, eased,
-starting AT the boundary: the grasp or release is finished before the eye leaves it.
+starting AT the boundary: the grasp or release is finished before the eye leaves it. With --saccade 1 it is on the
+next target from the first frame of the subtask: the eye is there before the hand leaves for it, as a client's
+GazeController is with a target it measures (foveavla_so101_task2_saccade).
 
   task    subtask -> focus
   pot     pick -> pot | place, retreat -> orange hollow cube
