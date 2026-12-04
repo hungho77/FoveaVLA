@@ -409,6 +409,21 @@ python scripts/train_pytorch.py foveavla_so101_task2_saccade --exp-name task2_sa
 python examples/so101/eval_foveavla.py ... --boxes boxes_focus5 --config foveavla_so101_task2_saccade --noise-seed 0
 ```
 
+Result (6,000 steps, same 10 held-out episodes, same action noise per query): no gain, and a loss where the gain was
+expected. Hand error against `foveavla_so101_task2_reach` with `glide=3.75` in mm (`self`; with the crops of the
+labels the numbers are the same within the errors):
+
+| `foveavla_so101_task2_saccade` against the reach model | hand error (mm) |
+|---|---|
+| First query after the focus went to a cube (15) | +7.5 ± 3.6 |
+| First query after the focus went to another target (10) | +7.8 ± 4.8 |
+| Queries with a target label (375) | +0.4 ± 0.3 |
+| All queries (1,131) | +0.1 ± 0.2 |
+
+A window that jumps at the boundary no longer shows the hand finishing the grasp or release, and no longer tells
+how long ago the subtask began, as a window that moves for 30 frames does. The cube-shift test is unchanged (0.69 ±
+0.04 of the shift against 0.66 ± 0.03). Use `foveavla_so101_task2_reach` with `glide=3.75`.
+
 On the robot (the focus indices are those of `so101_policy.FOCI`):
 
 ```python
